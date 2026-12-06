@@ -84,28 +84,33 @@ object KakuTesseract {
                 val lines = ArrayList<OcrResult>()
                 var text = StringBuilder()
                 var boxes = ArrayList<Rect>()
+                var choicesPerChar = ArrayList<List<String>>()
 
                 fun flush() {
                     if (text.isEmpty()) return
                     val union = Rect(boxes[0])
                     for (b in boxes) union.union(b)
-                    lines.add(OcrResult(text.toString(), union, boxes))
+                    val lineText = text.toString()
+                    lines.add(OcrResult(lineText, union, boxes, KakuCorrection.build(lineText, choicesPerChar)))
                     text = StringBuilder()
                     boxes = ArrayList()
+                    choicesPerChar = ArrayList()
                 }
 
                 val level = TessBaseAPI.PageIteratorLevel.RIL_SYMBOL
                 iterator.begin()
                 do {
                     if (iterator.isAtBeginningOf(TessBaseAPI.PageIteratorLevel.RIL_TEXTLINE)) flush()
-                    val best = iterator.symbolChoicesAndConfidence.firstOrNull()?.first
-                        ?: iterator.getUTF8Text(level)
-                        ?: ""
+                    val ranked = iterator.symbolChoicesAndConfidence.mapNotNull { it.first }
+                    val best = ranked.firstOrNull() ?: iterator.getUTF8Text(level) ?: ""
                     val box = iterator.getBoundingRect(level)
                     if (best.isNotBlank() && box != null) {
                         text.append(best)
                         // One box per UTF-16 char so text indices and boxes always line up.
-                        for (i in best.indices) boxes.add(Rect(box))
+                        for (i in best.indices) {
+                            boxes.add(Rect(box))
+                            choicesPerChar.add(if (best.length == 1) ranked else emptyList())
+                        }
                     }
                 } while (iterator.next(level))
                 flush()

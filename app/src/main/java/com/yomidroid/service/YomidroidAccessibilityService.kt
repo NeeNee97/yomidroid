@@ -1454,7 +1454,8 @@ class YomidroidAccessibilityService : AccessibilityService() {
                     OcrResult(
                         r.text,
                         Rect(r.lineBounds).apply { offset(left, top) },
-                        r.charBounds.map { b -> Rect(b).apply { offset(left, top) } }
+                        r.charBounds.map { b -> Rect(b).apply { offset(left, top) } },
+                        r.alternatives
                     )
                 }
                 if (shifted.isEmpty()) {
@@ -1471,12 +1472,16 @@ class YomidroidAccessibilityService : AccessibilityService() {
         }
     }
 
+    private var overlayPermissionAsked = false
+
     private fun showKakuPanel(results: List<OcrResult>, boxRect: Rect) {
         val container = overlayContainer ?: return
         val dp = resources.displayMetrics.density
         val panel = KakuTextPanel(
             context = this,
             lines = results.map { it.text },
+            alternatives = results.map { it.alternatives },
+            onSwap = { line, index, ch -> applyPanelSwap(line, index, ch) },
             maxHeightPx = (screenHeight * 0.30f).toInt(),
             onChar = { line, index ->
                 currentOcrResults.getOrNull(line)?.let { onTextTapped(it, index) }
@@ -1501,7 +1506,7 @@ class YomidroidAccessibilityService : AccessibilityService() {
     private fun startPanelEdit() {
         val boxRect = kakuBoxRect ?: return
         if (!android.provider.Settings.canDrawOverlays(this)) {
-            Toast.makeText(this, "Allow \"display over other apps\" for Yomidroid to edit text", Toast.LENGTH_LONG).show()
+            requestOverlayPermission()
             return
         }
         val initial = currentOcrResults.joinToString("") { it.text }
@@ -1541,10 +1546,53 @@ class YomidroidAccessibilityService : AccessibilityService() {
         )
         val results = KakuTesseract.layoutText(text, region, kakuVertical)
         if (results.isEmpty()) return
-        kakuBitmap = null // keep the screenshot alive through the overlay rebuild
+        rebuildKakuOverlay(results)
+    }
+
+    /** Rebuilds the overlay and panel from [results], keeping the box screenshot alive. */
+    private fun rebuildKakuOverlay(results: List<OcrResult>) {
+        val bmp = kakuBitmap ?: return
+        val boxRect = kakuBoxRect ?: return
+        kakuBitmap = null // removeOverlay() recycles it otherwise
         showTextOverlay(results, bmp, bmp.width, bmp.height, 0, 0)
         kakuBitmap = bmp
         showKakuPanel(results, boxRect)
+    }
+
+    /** Kaku-style quick swap: replace one character, then look up from it. */
+    private fun applyPanelSwap(line: Int, index: Int, ch: String) {
+        val old = currentOcrResults.getOrNull(line) ?: return
+        if (index !in old.text.indices) return
+        val was = old.text[index].toString()
+        val newText = old.text.substring(0, index) + ch + old.text.substring(index + 1)
+        val alts = old.alternatives?.toMutableList()
+        if (alts != null && index < alts.size) {
+            alts[index] = (listOf(was) + alts[index]).filter { it != ch }.distinct()
+        }
+        val results = currentOcrResults.mapIndexed { i, r ->
+            if (i == line) OcrResult(newText, r.lineBounds, r.charBounds, alts) else r
+        }
+        rebuildKakuOverlay(results)
+        currentOcrResults.getOrNull(line)?.let { onTextTapped(it, index) }
+    }
+
+    /** Sends the user to the "Display over other apps" page, once per request. */
+    private fun requestOverlayPermission() {
+        Toast.makeText(
+            this,
+            "Turn on \"Display over other apps\" for Yomidroid, then try Edit again",
+            Toast.LENGTH_LONG
+        ).show()
+        try {
+            startActivity(
+                Intent(
+                    android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    android.net.Uri.parse("package:$packageName")
+                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "Cannot open overlay permission page: ${e.message}")
+        }
     }
 
     // ==================== Service-Level Methods (shared by touch + hardware input) ====================
@@ -1824,6 +1872,11 @@ class YomidroidAccessibilityService : AccessibilityService() {
         originalMatchedText: String
     ) {
         if (!android.provider.Settings.canDrawOverlays(this)) {
+            if (!overlayPermissionAsked) {
+                overlayPermissionAsked = true
+                requestOverlayPermission()
+                return
+            }
             handleEditOcrInApp(entries, ocrResult.text, originalMatchedText, textBounds)
             return
         }

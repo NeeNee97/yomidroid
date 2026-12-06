@@ -14,6 +14,7 @@ import android.view.Gravity
 import android.view.GestureDetector
 import android.view.MotionEvent
 import android.view.View
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -35,6 +36,8 @@ private class CappedScrollView(context: Context, private val maxHeightPx: Int) :
 class KakuTextPanel(
     context: Context,
     private val lines: List<String>,
+    private val alternatives: List<List<List<String>>?>,
+    private val onSwap: (line: Int, index: Int, ch: String) -> Unit,
     maxHeightPx: Int,
     private val onChar: (line: Int, index: Int) -> Unit,
     private val onEdit: () -> Unit,
@@ -44,6 +47,98 @@ class KakuTextPanel(
     private val density = resources.displayMetrics.density
     private val shown = lines.joinToString("\n")
     private val body = TextView(context)
+    private var strip: HorizontalScrollView? = null
+    private var stripRow: LinearLayout? = null
+    private var dragging = false
+    private var hoverChip: TextView? = null
+
+    /** (offset in shown text, line, index in line) for a touch, or null on a line break / empty. */
+    private fun locate(e: MotionEvent): Triple<Int, Int, Int>? {
+        if (shown.isEmpty()) return null
+        val offset = body.getOffsetForPosition(e.x, e.y).coerceIn(0, shown.length - 1)
+        if (shown[offset] == '\n') return null
+        var line = 0
+        var base = 0
+        for ((i, l) in lines.withIndex()) {
+            line = i
+            if (offset <= base + l.length - 1) break
+            base += l.length + 1
+        }
+        return Triple(offset, line, offset - base)
+    }
+
+    private fun showStrip(line: Int, index: Int, alts: List<String>) {
+        removeStrip()
+        val row = LinearLayout(context).apply { orientation = HORIZONTAL }
+        for (a in alts) {
+            val chip = TextView(context).apply {
+                text = a
+                textSize = 22f
+                setTextColor(Color.WHITE)
+                gravity = Gravity.CENTER
+                tag = a
+                val p = (10 * density).toInt()
+                setPadding(p, p / 2, p, p / 2)
+                minWidth = (44 * density).toInt()
+                background = chipBg(false)
+                val lp = LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT)
+                lp.rightMargin = (6 * density).toInt()
+                layoutParams = lp
+                setOnClickListener { removeStrip(); onSwap(line, index, a) }
+            }
+            row.addView(chip)
+        }
+        val sv = HorizontalScrollView(context).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(row)
+        }
+        stripRow = row
+        strip = sv
+        addView(sv, 1, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+            topMargin = (4 * density).toInt()
+            bottomMargin = (4 * density).toInt()
+        })
+    }
+
+    private fun removeStrip() {
+        strip?.let { removeView(it) }
+        strip = null
+        stripRow = null
+        hoverChip = null
+    }
+
+    private fun chipBg(active: Boolean) = GradientDrawable().apply {
+        setColor(if (active) 0xCCFFC107.toInt() else 0x662196F3)
+        cornerRadius = 8 * density
+    }
+
+    private fun chipAt(ev: MotionEvent): TextView? {
+        val row = stripRow ?: return null
+        val loc = IntArray(2)
+        for (i in 0 until row.childCount) {
+            val c = row.getChildAt(i) as TextView
+            c.getLocationOnScreen(loc)
+            if (ev.rawX >= loc[0] && ev.rawX <= loc[0] + c.width &&
+                ev.rawY >= loc[1] && ev.rawY <= loc[1] + c.height) return c
+        }
+        return null
+    }
+
+    private fun trackDrag(ev: MotionEvent) {
+        val c = chipAt(ev)
+        if (c !== hoverChip) {
+            hoverChip?.background = chipBg(false)
+            c?.background = chipBg(true)
+            hoverChip = c
+        }
+    }
+
+    private fun finishDrag(ev: MotionEvent) {
+        val c = chipAt(ev)
+        hoverChip?.background = chipBg(false)
+        hoverChip = null
+        c?.performClick() // released on a chip: apply it; elsewhere the strip stays tappable
+    }
 
     init {
         orientation = VERTICAL
@@ -75,27 +170,35 @@ class KakuTextPanel(
         val tap = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
             override fun onDown(e: MotionEvent): Boolean = true
             override fun onSingleTapUp(e: MotionEvent): Boolean {
-                if (shown.isEmpty()) return true
-                val offset = body.getOffsetForPosition(e.x, e.y).coerceIn(0, shown.length - 1)
-                if (shown[offset] == '\n') return true
-                var line = 0
-                var base = 0
-                for ((i, l) in lines.withIndex()) {
-                    if (offset <= base + l.length - 1) {
-                        line = i
-                        break
-                    }
-                    base += l.length + 1
-                    line = i
-                }
-                highlight(offset, 1)
-                onChar(line, offset - base)
+                removeStrip()
+                val pos = locate(e) ?: return true
+                highlight(pos.first, 1)
+                onChar(pos.second, pos.third)
                 return true
+            }
+
+            override fun onLongPress(e: MotionEvent) {
+                val pos = locate(e) ?: return
+                val alts = alternatives.getOrNull(pos.second)?.getOrNull(pos.third)
+                if (alts.isNullOrEmpty()) {
+                    Toast.makeText(context, "No alternatives for this character", Toast.LENGTH_SHORT).show()
+                    return
+                }
+                highlight(pos.first, 1)
+                showStrip(pos.second, pos.third, alts)
+                dragging = true
+                parent?.requestDisallowInterceptTouchEvent(true)
+                (body.parent as? View)?.parent?.requestDisallowInterceptTouchEvent(true)
             }
         })
         body.setOnTouchListener { _, ev ->
             tap.onTouchEvent(ev)
-            false
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_MOVE -> if (dragging) trackDrag(ev)
+                MotionEvent.ACTION_UP -> if (dragging) { dragging = false; finishDrag(ev) }
+                MotionEvent.ACTION_CANCEL -> dragging = false
+            }
+            true
         }
         val scroll = CappedScrollView(context, maxHeightPx)
         scroll.addView(body)
