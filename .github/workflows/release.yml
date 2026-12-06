@@ -86,6 +86,17 @@ jobs:
           cp app/build/outputs/apk/debug/app-debug.apk "dist/${APK}"
           ls -la dist/
 
+      - name: Diagnose APK (installability)
+        run: |
+          BT="$ANDROID_HOME/build-tools/34.0.0"
+          APK="app/build/outputs/apk/debug/app-debug.apk"
+          ls -la "$APK"
+          echo "--- badging"; "$BT/aapt2" dump badging "$APK" | grep -E "^(package|sdkVersion|targetSdkVersion|native-code|uses-permission)" | head -30
+          echo "--- signature"; "$BT/apksigner" verify --verbose --print-certs "$APK" | head -12 || true
+          echo "--- zipalign"; "$BT/zipalign" -c -P 16 -v 4 "$APK" | tail -5 || true
+          echo "--- libs"; unzip -l "$APK" | grep -E "lib/|traineddata" | head -40
+        continue-on-error: true
+
       - name: Upload APK as workflow artifact
         uses: actions/upload-artifact@v4
         with:
