@@ -49,8 +49,6 @@ class KakuTextPanel(
     private val body = TextView(context)
     private var strip: HorizontalScrollView? = null
     private var stripRow: LinearLayout? = null
-    private var dragging = false
-    private var hoverChip: TextView? = null
 
     /** (offset in shown text, line, index in line) for a touch, or null on a line break / empty. */
     private fun locate(e: MotionEvent): Triple<Int, Int, Int>? {
@@ -80,7 +78,7 @@ class KakuTextPanel(
                 val p = (10 * density).toInt()
                 setPadding(p, p / 2, p, p / 2)
                 minWidth = (44 * density).toInt()
-                background = chipBg(false)
+                background = chipBg()
                 val lp = LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT)
                 lp.rightMargin = (6 * density).toInt()
                 layoutParams = lp
@@ -104,41 +102,13 @@ class KakuTextPanel(
         strip?.let { removeView(it) }
         strip = null
         stripRow = null
-        hoverChip = null
     }
 
-    private fun chipBg(active: Boolean) = GradientDrawable().apply {
-        setColor(if (active) 0xCCFFC107.toInt() else 0x662196F3)
+    private fun chipBg() = GradientDrawable().apply {
+        setColor(0x662196F3)
         cornerRadius = 8 * density
     }
 
-    private fun chipAt(ev: MotionEvent): TextView? {
-        val row = stripRow ?: return null
-        val loc = IntArray(2)
-        for (i in 0 until row.childCount) {
-            val c = row.getChildAt(i) as TextView
-            c.getLocationOnScreen(loc)
-            if (ev.rawX >= loc[0] && ev.rawX <= loc[0] + c.width &&
-                ev.rawY >= loc[1] && ev.rawY <= loc[1] + c.height) return c
-        }
-        return null
-    }
-
-    private fun trackDrag(ev: MotionEvent) {
-        val c = chipAt(ev)
-        if (c !== hoverChip) {
-            hoverChip?.background = chipBg(false)
-            c?.background = chipBg(true)
-            hoverChip = c
-        }
-    }
-
-    private fun finishDrag(ev: MotionEvent) {
-        val c = chipAt(ev)
-        hoverChip?.background = chipBg(false)
-        hoverChip = null
-        c?.performClick() // released on a chip: apply it; elsewhere the strip stays tappable
-    }
 
     init {
         orientation = VERTICAL
@@ -186,18 +156,10 @@ class KakuTextPanel(
                 }
                 highlight(pos.first, 1)
                 showStrip(pos.second, pos.third, alts)
-                dragging = true
-                parent?.requestDisallowInterceptTouchEvent(true)
-                (body.parent as? View)?.parent?.requestDisallowInterceptTouchEvent(true)
             }
         })
         body.setOnTouchListener { _, ev ->
             tap.onTouchEvent(ev)
-            when (ev.actionMasked) {
-                MotionEvent.ACTION_MOVE -> if (dragging) trackDrag(ev)
-                MotionEvent.ACTION_UP -> if (dragging) { dragging = false; finishDrag(ev) }
-                MotionEvent.ACTION_CANCEL -> dragging = false
-            }
             true
         }
         val scroll = CappedScrollView(context, maxHeightPx)

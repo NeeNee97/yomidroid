@@ -1573,7 +1573,6 @@ class YomidroidAccessibilityService : AccessibilityService() {
             if (i == line) OcrResult(newText, r.lineBounds, r.charBounds, alts) else r
         }
         rebuildKakuOverlay(results)
-        currentOcrResults.getOrNull(line)?.let { onTextTapped(it, index) }
     }
 
     /** Sends the user to the "Display over other apps" page, once per request. */
