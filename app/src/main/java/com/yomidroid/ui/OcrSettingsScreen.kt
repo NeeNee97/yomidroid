@@ -19,6 +19,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import com.yomidroid.config.CropPreset
+import com.yomidroid.config.KakuBoxConfig
+import com.yomidroid.config.KakuBoxConfigManager
 import com.yomidroid.config.MangaOcrCropScaling
 import com.yomidroid.config.MangaOcrDetector
 import com.yomidroid.config.OcrConfig
@@ -164,6 +166,10 @@ fun OcrSettingsScreen(
                     onChange = ::saveAndApply
                 )
             }
+
+            Spacer(Modifier.height(24.dp))
+
+            KakuBoxSection()
 
             Spacer(Modifier.height(24.dp))
 
@@ -607,5 +613,79 @@ private fun CropPreview(left: Float, top: Float, right: Float, bottom: Float) {
             size = androidx.compose.ui.geometry.Size(selWidth, selHeight),
             style = androidx.compose.ui.graphics.drawscope.Stroke(width = 3f)
         )
+    }
+}
+
+
+@Composable
+private fun KakuBoxSection() {
+    val context = LocalContext.current
+    val manager = remember { KakuBoxConfigManager(context) }
+    var cfg by remember { mutableStateOf(manager.getConfig()) }
+
+    fun update(new: KakuBoxConfig) {
+        val toggled = new.enabled != cfg.enabled
+        cfg = new
+        manager.saveConfig(new)
+        if (toggled) YomidroidAccessibilityService.instance?.reloadKakuBox()
+    }
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
+    ) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Text("Kaku-style capture box", style = MaterialTheme.typography.titleSmall)
+            HelperText(
+                "A box you place over a speech bubble. Double-tap it to read only its contents " +
+                    "(Tesseract, like Kaku). The floating button still scans the whole screen " +
+                    "with the engine chosen above."
+            )
+            Spacer(Modifier.height(12.dp))
+            ToggleRow(
+                label = "Show the box with the button",
+                description = "Drag the middle to move, drag an edge or corner to resize.",
+                checked = cfg.enabled,
+                onChange = { update(cfg.copy(enabled = it)) }
+            )
+            ToggleRow(
+                label = "Instant mode",
+                description = "Reads a thin box as soon as you let go after moving or resizing it.",
+                checked = cfg.instantMode,
+                onChange = { update(cfg.copy(instantMode = it)) }
+            )
+            ToggleRow(
+                label = "Black-and-white filter",
+                description = "Sharpens text for Tesseract. Turn off for coloured or soft text.",
+                checked = cfg.binarize,
+                onChange = { update(cfg.copy(binarize = it)) }
+            )
+            if (cfg.binarize) {
+                Spacer(Modifier.height(8.dp))
+                SettingLabel("Filter threshold: ${cfg.threshold}")
+                HelperText("Lower = only darker pixels count as text. Kaku's default is 128.")
+                Slider(
+                    value = cfg.threshold.toFloat(),
+                    onValueChange = { update(cfg.copy(threshold = it.toInt().coerceIn(1, 254))) },
+                    valueRange = 1f..254f
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+            SettingLabel("Text direction")
+            Spacer(Modifier.height(4.dp))
+            SegmentedRow(
+                options = listOf(0, 1, 2),
+                selected = cfg.direction,
+                label = { when (it) { 1 -> "Horizontal"; 2 -> "Vertical"; else -> "Auto (box shape)" } },
+                onSelect = { update(cfg.copy(direction = it)) }
+            )
+            Spacer(Modifier.height(12.dp))
+            OutlinedButton(onClick = {
+                YomidroidAccessibilityService.instance?.resetKakuBoxPosition()
+                Toast.makeText(context, "Box reset", Toast.LENGTH_SHORT).show()
+            }) {
+                Text("Reset box position and size")
+            }
+        }
     }
 }

@@ -6,6 +6,7 @@ import android.content.Intent
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.PixelFormat
+import android.graphics.Point
 import android.graphics.Rect
 import android.os.Build
 import android.os.Handler
@@ -39,6 +40,9 @@ import com.yomidroid.config.InputConfigManager
 import com.yomidroid.config.OcrConfig
 import com.yomidroid.config.OcrConfigManager
 import com.yomidroid.ocr.CropCalculator
+import com.yomidroid.ocr.KakuTesseract
+import com.yomidroid.config.KakuBoxConfig
+import com.yomidroid.config.KakuBoxConfigManager
 import com.yomidroid.ocr.OcrEngine
 import com.yomidroid.ocr.OcrEngineFactory
 import com.yomidroid.anki.ExportResult
@@ -249,6 +253,10 @@ class YomidroidAccessibilityService : AccessibilityService() {
 
         // Create FAB
         createFab()
+
+        // Kaku-style capture box (shown whenever the FAB is shown)
+        kakuConfigManager = KakuBoxConfigManager(this)
+        updateKakuBoxVisibility()
     }
 
     /**
@@ -310,6 +318,7 @@ class YomidroidAccessibilityService : AccessibilityService() {
         val visible = config.fabEnabled && !fabHiddenByToggle
         fabView?.visibility = if (visible) View.VISIBLE else View.GONE
         Log.d(TAG, "FAB visibility updated: enabled=${config.fabEnabled}, hiddenByToggle=$fabHiddenByToggle")
+        updateKakuBoxVisibility()
     }
 
     private fun getStatusBarHeight(): Int {
@@ -403,6 +412,7 @@ class YomidroidAccessibilityService : AccessibilityService() {
 
         // Update FAB position to stay on screen
         updateFabPositionForNewDimensions()
+        reloadKakuBox()
 
         // Dismiss overlay if visible (coordinates won't match anymore)
         if (overlayView != null) {
@@ -423,6 +433,7 @@ class YomidroidAccessibilityService : AccessibilityService() {
         stopStickMovement()
 
         removeFab()
+        removeKakuBox()
         removeOverlay()
 
         // Close OCR engine
@@ -515,8 +526,10 @@ class YomidroidAccessibilityService : AccessibilityService() {
             return
         }
 
-        // Hide FAB before capture
+        // Hide FAB (and the Kaku box) before capture
+        captureInFlight = true
         fabView?.visibility = View.INVISIBLE
+        kakuBox?.visibility = View.INVISIBLE
 
         // Small delay to ensure FAB is hidden before screenshot capture
         handler.postDelayed({
@@ -532,6 +545,9 @@ class YomidroidAccessibilityService : AccessibilityService() {
                 object : TakeScreenshotCallback {
                     override fun onSuccess(result: ScreenshotResult) {
                         Log.d(TAG, "Screenshot success")
+                        captureInFlight = false
+                        val boxRequest = pendingBoxRequest
+                        pendingBoxRequest = null
                         updateFabVisibility()
 
                         try {
@@ -546,7 +562,11 @@ class YomidroidAccessibilityService : AccessibilityService() {
                                 Log.d(TAG, "Screenshot: ${softwareBitmap.width}x${softwareBitmap.height}, " +
                                     "Screen: ${screenWidth}x${screenHeight}, " +
                                     "Scale: ${screenWidth.toFloat()/softwareBitmap.width}x${screenHeight.toFloat()/softwareBitmap.height}")
-                                processOcr(softwareBitmap)
+                                if (boxRequest != null) {
+                                    processBoxOcr(softwareBitmap, boxRequest.first, boxRequest.second)
+                                } else {
+                                    processOcr(softwareBitmap)
+                                }
                             } else {
                                 Log.e(TAG, "Failed to create bitmap from hardware buffer")
                             }
@@ -559,6 +579,8 @@ class YomidroidAccessibilityService : AccessibilityService() {
 
                     override fun onFailure(errorCode: Int) {
                         Log.e(TAG, "Screenshot failed with error code: $errorCode")
+                        captureInFlight = false
+                        pendingBoxRequest = null
                         updateFabVisibility()
 
                         val errorMsg = when (errorCode) {
@@ -1002,6 +1024,8 @@ class YomidroidAccessibilityService : AccessibilityService() {
         handler.post {
             charGrid = overlayView?.getCharacterGrid() ?: emptyList()
         }
+
+        updateKakuBoxVisibility()
     }
 
     private fun removeOverlay() {
@@ -1016,6 +1040,9 @@ class YomidroidAccessibilityService : AccessibilityService() {
 
         ocrEditWindow?.dismiss()
         ocrEditWindow = null
+        kakuPanel = null
+        kakuBitmap?.let { if (!it.isRecycled) it.recycle() }
+        kakuBitmap = null
 
         // Remove the container (which holds both overlayView and any WebView popup)
         overlayContainer?.let { container ->
@@ -1051,6 +1078,8 @@ class YomidroidAccessibilityService : AccessibilityService() {
 
         // Clear lookup cache when overlay is dismissed
         clearLookupCache()
+
+        updateKakuBoxVisibility()
     }
 
     private fun exportToAnki(
@@ -1205,6 +1234,7 @@ class YomidroidAccessibilityService : AccessibilityService() {
 
                     // Set up highlighting regardless of popup type
                     overlayView?.setHighlightFromUnified(context, unifiedIndex, firstEntry.matchedText.length)
+                    kakuPanel?.highlightUnified(unifiedIndex, firstEntry.matchedText.length)
 
                     // Always use WebView popup for consistent styling
                     val container = overlayContainer
@@ -1287,6 +1317,234 @@ class YomidroidAccessibilityService : AccessibilityService() {
                 }
             }
         }
+    }
+
+
+    // ==================== Kaku-style capture box ====================
+
+    private var kakuConfigManager: KakuBoxConfigManager? = null
+    private var kakuBox: KakuBoxView? = null
+    private var kakuPanel: KakuTextPanel? = null
+    private var kakuBitmap: Bitmap? = null
+    private var kakuBoxRect: Rect? = null
+    private var kakuVertical = false
+    private var pendingBoxRequest: Pair<Rect, Boolean>? = null
+    private var captureInFlight = false
+
+    private fun createKakuBox() {
+        if (kakuBox != null || screenWidth <= 0 || screenHeight <= 0) return
+        val state = getSharedPreferences("kaku_box_state", MODE_PRIVATE)
+        val w = state.getInt("w", (screenWidth * 0.6f).toInt()).coerceIn(1, screenWidth)
+        val h = state.getInt("h", (screenHeight * 0.15f).toInt()).coerceIn(1, screenHeight)
+        val x = state.getInt("x", (screenWidth - w) / 2).coerceIn(0, screenWidth - w)
+        val y = state.getInt("y", screenHeight / 4).coerceIn(0, screenHeight - h)
+        val lp = WindowManager.LayoutParams(
+            w,
+            h,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            this.x = x
+            this.y = y
+        }
+        val view = KakuBoxView(
+            context = this,
+            wm = windowManager,
+            lp = lp,
+            screenSize = { Point(screenWidth, screenHeight) },
+            directionMode = { kakuConfigManager?.getConfig()?.direction ?: 0 },
+            instantMode = { kakuConfigManager?.getConfig()?.instantMode ?: true },
+            onOcr = { rect, vertical -> requestBoxOcr(rect, vertical) },
+            onGeometryChanged = { nx, ny, nw, nh ->
+                state.edit().putInt("x", nx).putInt("y", ny).putInt("w", nw).putInt("h", nh).apply()
+            }
+        )
+        try {
+            windowManager.addView(view, lp)
+            kakuBox = view
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to add Kaku box: ${e.message}", e)
+        }
+    }
+
+    private fun removeKakuBox() {
+        kakuBox?.let {
+            try {
+                windowManager.removeView(it)
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to remove Kaku box: ${e.message}")
+            }
+        }
+        kakuBox = null
+    }
+
+    /** The box is shown exactly when the FAB is, except while a result overlay or capture is up. */
+    private fun updateKakuBoxVisibility() {
+        val cfg = kakuConfigManager?.getConfig() ?: return
+        val fabOn = (colorConfigManager?.getConfig()?.fabEnabled == true) && !fabHiddenByToggle
+        if (!cfg.enabled) {
+            removeKakuBox()
+            return
+        }
+        if (fabOn && kakuBox == null) createKakuBox()
+        val show = fabOn && overlayContainer == null && !captureInFlight
+        kakuBox?.visibility = if (show) View.VISIBLE else View.INVISIBLE
+    }
+
+    /** Re-reads settings / screen size (also used after rotation). */
+    fun reloadKakuBox() {
+        removeKakuBox()
+        updateKakuBoxVisibility()
+    }
+
+    fun resetKakuBoxPosition() {
+        getSharedPreferences("kaku_box_state", MODE_PRIVATE).edit().clear().apply()
+        reloadKakuBox()
+    }
+
+    private fun requestBoxOcr(rect: Rect, vertical: Boolean) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            Toast.makeText(this, "Screenshot requires Android 11+", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (overlayContainer != null || captureInFlight) return
+        pendingBoxRequest = Pair(Rect(rect), vertical)
+        captureInFlight = true
+        kakuBox?.visibility = View.INVISIBLE
+        fabView?.visibility = View.INVISIBLE
+        handler.postDelayed({ takeScreenshotAndProcess() }, FAB_HIDE_DELAY_MS)
+    }
+
+    private fun processBoxOcr(bitmap: Bitmap, rect: Rect, vertical: Boolean) {
+        val cfg = kakuConfigManager?.getConfig() ?: KakuBoxConfig()
+        val sx = bitmap.width.toFloat() / screenWidth
+        val sy = bitmap.height.toFloat() / screenHeight
+        val left = (rect.left * sx).toInt().coerceIn(0, bitmap.width - 1)
+        val top = (rect.top * sy).toInt().coerceIn(0, bitmap.height - 1)
+        val right = (rect.right * sx).toInt().coerceIn(left + 1, bitmap.width)
+        val bottom = (rect.bottom * sy).toInt().coerceIn(top + 1, bitmap.height)
+        val crop = Bitmap.createBitmap(bitmap, left, top, right - left, bottom - top)
+        kakuBox?.setBusy(true)
+        serviceScope.launch {
+            val lines: List<OcrResult>? = withContext(Dispatchers.Default) {
+                try {
+                    KakuTesseract.recognize(
+                        this@YomidroidAccessibilityService, crop, vertical, cfg.binarize, cfg.threshold
+                    )
+                } catch (e: Exception) {
+                    Log.e(TAG, "Kaku OCR failed: ${e.message}", e)
+                    null
+                } finally {
+                    crop.recycle()
+                }
+            }
+            withContext(Dispatchers.Main) {
+                kakuBox?.setBusy(false)
+                if (lines == null) {
+                    Toast.makeText(this@YomidroidAccessibilityService, "OCR failed", Toast.LENGTH_SHORT).show()
+                    bitmap.recycle()
+                    return@withContext
+                }
+                val shifted = lines.map { r ->
+                    OcrResult(
+                        r.text,
+                        Rect(r.lineBounds).apply { offset(left, top) },
+                        r.charBounds.map { b -> Rect(b).apply { offset(left, top) } }
+                    )
+                }
+                if (shifted.isEmpty()) {
+                    Toast.makeText(this@YomidroidAccessibilityService, "No text recognized", Toast.LENGTH_SHORT).show()
+                    bitmap.recycle()
+                    return@withContext
+                }
+                showTextOverlay(shifted, bitmap, bitmap.width, bitmap.height, 0, 0)
+                kakuBitmap = bitmap
+                kakuBoxRect = Rect(rect)
+                kakuVertical = vertical
+                showKakuPanel(shifted, rect)
+            }
+        }
+    }
+
+    private fun showKakuPanel(results: List<OcrResult>, boxRect: Rect) {
+        val container = overlayContainer ?: return
+        val dp = resources.displayMetrics.density
+        val panel = KakuTextPanel(
+            context = this,
+            lines = results.map { it.text },
+            maxHeightPx = (screenHeight * 0.30f).toInt(),
+            onChar = { line, index ->
+                currentOcrResults.getOrNull(line)?.let { onTextTapped(it, index) }
+            },
+            onEdit = { startPanelEdit() },
+            onClose = { removeOverlay() }
+        )
+        val lp = android.widget.FrameLayout.LayoutParams(
+            android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+            android.widget.FrameLayout.LayoutParams.WRAP_CONTENT
+        )
+        val onTop = boxRect.centerY() > screenHeight / 2
+        lp.gravity = if (onTop) Gravity.TOP else Gravity.BOTTOM
+        lp.leftMargin = (10 * dp).toInt()
+        lp.rightMargin = (10 * dp).toInt()
+        if (onTop) lp.topMargin = statusBarHeight + (8 * dp).toInt() else lp.bottomMargin = (56 * dp).toInt()
+        container.addView(panel, lp)
+        kakuPanel = panel
+    }
+
+    /** Edit the whole recognized text in the floating edit box, then rebuild the overlay with it. */
+    private fun startPanelEdit() {
+        val boxRect = kakuBoxRect ?: return
+        if (!android.provider.Settings.canDrawOverlays(this)) {
+            Toast.makeText(this, "Allow \"display over other apps\" for Yomidroid to edit text", Toast.LENGTH_LONG).show()
+            return
+        }
+        val initial = currentOcrResults.joinToString("") { it.text }
+        val crop = cropScreenshotAround(boxRect)
+        overlayPopupWebView?.hide()
+        overlayContainer?.visibility = View.GONE
+
+        ocrEditWindow?.dismiss()
+        val window = OcrEditWindow(this, windowManager)
+        ocrEditWindow = window
+        window.show(
+            initialText = initial,
+            crop = crop,
+            onDone = { newText ->
+                ocrEditWindow = null
+                overlayContainer?.visibility = View.VISIBLE
+                val text = newText.trim()
+                if (text.isNotEmpty() && text != initial) applyPanelEdit(text)
+            },
+            onCancel = {
+                ocrEditWindow = null
+                overlayContainer?.visibility = View.VISIBLE
+            }
+        )
+    }
+
+    private fun applyPanelEdit(text: String) {
+        val bmp = kakuBitmap ?: return
+        val boxRect = kakuBoxRect ?: return
+        val sx = bmp.width.toFloat() / screenWidth
+        val sy = bmp.height.toFloat() / screenHeight
+        val region = Rect(
+            (boxRect.left * sx).toInt(),
+            (boxRect.top * sy).toInt(),
+            (boxRect.right * sx).toInt(),
+            (boxRect.bottom * sy).toInt()
+        )
+        val results = KakuTesseract.layoutText(text, region, kakuVertical)
+        if (results.isEmpty()) return
+        kakuBitmap = null // keep the screenshot alive through the overlay rebuild
+        showTextOverlay(results, bmp, bmp.width, bmp.height, 0, 0)
+        kakuBitmap = bmp
+        showKakuPanel(results, boxRect)
     }
 
     // ==================== Service-Level Methods (shared by touch + hardware input) ====================
@@ -1514,6 +1772,7 @@ class YomidroidAccessibilityService : AccessibilityService() {
                 val container = overlayContainer ?: return@withContext
                 if (unifiedIndex >= 0) {
                     overlayView?.setHighlightFromUnified(ctx, unifiedIndex, matchLen)
+                    kakuPanel?.highlightUnified(unifiedIndex, matchLen)
                 }
                 lastShownEntries = entries
                 lastShownOcrText = ocrResult.text
