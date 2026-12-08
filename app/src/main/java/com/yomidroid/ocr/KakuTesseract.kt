@@ -90,8 +90,8 @@ object KakuTesseract {
                     if (text.isEmpty()) return
                     val union = Rect(boxes[0])
                     for (b in boxes) union.union(b)
-                    val lineText = text.toString()
-                    lines.add(OcrResult(lineText, union, boxes, KakuCorrection.build(lineText, choicesPerChar)))
+                    val (lineText, choices) = KakuCorrection.fixIsolated(text.toString(), choicesPerChar)
+                    lines.add(OcrResult(lineText, union, boxes, KakuCorrection.build(lineText, choices)))
                     text = StringBuilder()
                     boxes = ArrayList()
                     choicesPerChar = ArrayList()

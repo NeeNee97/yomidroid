@@ -163,6 +163,33 @@ object KakuCorrection {
     private fun isKanji(c: Char) = c in '\u4E00'..'\u9FFF' || c in '\u3400'..'\u4DBF'
     private fun isJapanese(c: Char) = isHiragana(c) || isKatakana(c) || isKanji(c)
 
+    private fun isAsciiAlnum(c: Char?) = c != null && (c in 'A'..'Z' || c in 'a'..'z' || c in '0'..'9')
+
+    /**
+     * Blanket rule: a lone Latin letter or look-alike symbol (L, U, z, 〈, <, ...) with no Latin
+     * letters or digits next to it is almost always a misread kana here. Swap it for Tesseract's
+     * best Japanese guess, or Kaku's known mistake table. The original stays as a proposal.
+     */
+    fun fixIsolated(text: String, choices: List<List<String>>): Pair<String, List<List<String>>> {
+        val sb = StringBuilder()
+        val outChoices = ArrayList<List<String>>(text.length)
+        for (i in text.indices) {
+            val c = text[i]
+            val s = c.toString()
+            val own = choices.getOrNull(i) ?: emptyList()
+            var out = s
+            val suspect = c in 'A'..'Z' || c in 'a'..'z' || mistakeTarget.containsKey(s)
+            if (suspect && !isAsciiAlnum(text.getOrNull(i - 1)) && !isAsciiAlnum(text.getOrNull(i + 1))) {
+                val target = own.firstOrNull { it.length == 1 && isJapanese(it[0]) && it != s }
+                    ?: mistakeTarget[s]?.takeIf { it.isNotEmpty() }
+                if (target != null) out = target
+            }
+            sb.append(out)
+            outChoices.add(if (out != s) listOf(s) + own.filter { it != out } else own)
+        }
+        return Pair(sb.toString(), outChoices)
+    }
+
     /**
      * @param text the recognized line
      * @param tessChoices Tesseract's ranked guesses for each character (may be shorter than [text])

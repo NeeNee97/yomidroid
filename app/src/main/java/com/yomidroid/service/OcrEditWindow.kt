@@ -142,14 +142,23 @@ class OcrEditWindow(
         }
 
         val caret = if (cursor in 0..initialText.length) cursor else initialText.length
-        // Taking focus moves the caret to the end; put it back (focus can arrive a moment late).
-        edit.setOnFocusChangeListener { _, hasFocus -> if (hasFocus) edit.post { edit.setSelection(caret) } }
-        edit.requestFocus()
-        edit.postDelayed({ if (edit.isAttachedToWindow) edit.setSelection(caret) }, 200)
-        edit.post {
-            val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+        val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+        fun keyboard() {
+            if (!edit.isAttachedToWindow) return
+            edit.requestFocus()
+            edit.setSelection(caret) // taking focus moves the caret to the end
             imm.showSoftInput(edit, InputMethodManager.SHOW_IMPLICIT)
         }
+        // The window only gets input focus a moment after it is added, so ask again then.
+        edit.viewTreeObserver.addOnWindowFocusChangeListener(object : android.view.ViewTreeObserver.OnWindowFocusChangeListener {
+            override fun onWindowFocusChanged(hasFocus: Boolean) {
+                if (hasFocus) edit.post { keyboard() }
+            }
+        })
+        edit.requestFocus()
+        edit.post { keyboard() }
+        edit.postDelayed({ keyboard() }, 250)
+        edit.postDelayed({ keyboard() }, 600)
     }
 
     fun dismiss() {
