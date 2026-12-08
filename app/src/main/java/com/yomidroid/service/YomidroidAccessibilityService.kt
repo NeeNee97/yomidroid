@@ -65,6 +65,7 @@ class YomidroidAccessibilityService : AccessibilityService() {
 
     companion object {
         private const val TAG = "Yomidroid"
+        private const val TRANSLATE_PKG = "com.google.android.apps.translate"
 
         // Timing constants
         private const val DOUBLE_TAP_TIMEOUT_MS = 300L
@@ -341,6 +342,25 @@ class YomidroidAccessibilityService : AccessibilityService() {
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
             AccessibilityEvent.TYPE_WINDOWS_CHANGED -> refreshForegroundApp()
         }
+        if (translateHidden && event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            val pkg = event.packageName?.toString()
+            if (pkg == TRANSLATE_PKG) {
+                translateSeen = true
+            } else if (translateSeen && pkg != packageName) {
+                restoreAfterTranslate()
+            }
+        }
+    }
+
+    /** Safety net: if the translator never showed up, bring the overlay back. */
+    private val translateRestore = Runnable { if (!translateSeen) restoreAfterTranslate() }
+
+    private fun restoreAfterTranslate() {
+        handler.removeCallbacks(translateRestore)
+        if (!translateHidden) return
+        translateHidden = false
+        translateSeen = false
+        overlayContainer?.visibility = View.VISIBLE
     }
 
     /**
@@ -1041,6 +1061,7 @@ class YomidroidAccessibilityService : AccessibilityService() {
         ocrEditWindow?.dismiss()
         ocrEditWindow = null
         kakuPanel = null
+        translateHidden = false
         if (keepKakuCarryOnce) keepKakuCarryOnce = false else kakuCarry = emptyList()
         kakuBitmap?.let { if (!it.isRecycled) it.recycle() }
         kakuBitmap = null
@@ -1335,6 +1356,8 @@ class YomidroidAccessibilityService : AccessibilityService() {
     private var keepKakuCarryOnce = false
     /** Where the edit cursor goes (offset in the single-line text), -1 = end. */
     private var kakuCursor = -1
+    private var translateHidden = false
+    private var translateSeen = false
     private var pendingBoxRequest: Pair<Rect, Boolean>? = null
     private var captureInFlight = false
 
@@ -1624,6 +1647,14 @@ class YomidroidAccessibilityService : AccessibilityService() {
 
     /** Hands the text to the translation app's pop-up (it is already on the clipboard). */
     private fun sendToTranslator(text: String) {
+        // The translator is a normal app window and would open underneath our overlay:
+        // hide the overlay while it is up and bring it back when the user leaves it.
+        overlayPopupWebView?.hide()
+        overlayContainer?.visibility = View.GONE
+        translateHidden = true
+        translateSeen = false
+        handler.removeCallbacks(translateRestore)
+        handler.postDelayed(translateRestore, 20_000)
         fun launch(pkg: String?): Boolean = try {
             val i = Intent(Intent.ACTION_PROCESS_TEXT).apply {
                 type = "text/plain"
@@ -1649,6 +1680,7 @@ class YomidroidAccessibilityService : AccessibilityService() {
             )
         } catch (e: Exception) {
             Toast.makeText(this, "No translation app found (text copied)", Toast.LENGTH_LONG).show()
+            restoreAfterTranslate()
         }
     }
 

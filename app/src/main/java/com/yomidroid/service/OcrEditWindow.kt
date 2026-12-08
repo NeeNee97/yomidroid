@@ -141,7 +141,11 @@ class OcrEditWindow(
             return
         }
 
+        val caret = if (cursor in 0..initialText.length) cursor else initialText.length
+        // Taking focus moves the caret to the end; put it back (focus can arrive a moment late).
+        edit.setOnFocusChangeListener { _, hasFocus -> if (hasFocus) edit.post { edit.setSelection(caret) } }
         edit.requestFocus()
+        edit.postDelayed({ if (edit.isAttachedToWindow) edit.setSelection(caret) }, 200)
         edit.post {
             val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
             imm.showSoftInput(edit, InputMethodManager.SHOW_IMPLICIT)
