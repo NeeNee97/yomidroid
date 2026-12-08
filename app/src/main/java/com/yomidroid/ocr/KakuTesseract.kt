@@ -101,8 +101,13 @@ object KakuTesseract {
                 iterator.begin()
                 do {
                     if (iterator.isAtBeginningOf(TessBaseAPI.PageIteratorLevel.RIL_TEXTLINE)) flush()
-                    val ranked = iterator.symbolChoicesAndConfidence.mapNotNull { it.first }
-                    val best = ranked.firstOrNull() ?: iterator.getUTF8Text(level) ?: ""
+                    var ranked = iterator.symbolChoicesAndConfidence.mapNotNull { it.first }
+                    var best = ranked.firstOrNull() ?: iterator.getUTF8Text(level) ?: ""
+                    if (isBarLike(best, text.lastOrNull())) {
+                        // A vertical stroke in Japanese text is almost always the long vowel mark.
+                        ranked = listOf("ー") + ranked.filter { it != "ー" }
+                        best = "ー"
+                    }
                     val box = iterator.getBoundingRect(level)
                     if (best.isNotBlank() && box != null) {
                         text.append(best)
@@ -128,6 +133,15 @@ object KakuTesseract {
      * Lays [text] out inside [region] with evenly spaced characters. Used after the user edits
      * the recognized text, so lookups, popups and highlights keep working on corrected text.
      */
+    private val bars = setOf("|", "｜", "│", "┃", "丨", "ǀ", "∣", "¦")
+    private val dashes = setOf("—", "―", "–", "−", "-", "‐", "－", "_")
+
+    private fun isBarLike(c: String, prev: Char?): Boolean {
+        if (c in bars) return true
+        val afterKatakana = prev != null && prev in '\u30A0'..'\u30FF'
+        return afterKatakana && (c in dashes || c == "l" || c == "I")
+    }
+
     fun layoutText(text: String, region: Rect, vertical: Boolean): List<OcrResult> {
         val rows = text.split('\n').filter { it.isNotEmpty() }
         if (rows.isEmpty()) return emptyList()

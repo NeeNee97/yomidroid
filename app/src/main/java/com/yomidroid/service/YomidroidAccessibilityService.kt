@@ -1041,6 +1041,7 @@ class YomidroidAccessibilityService : AccessibilityService() {
         ocrEditWindow?.dismiss()
         ocrEditWindow = null
         kakuPanel = null
+        if (keepKakuCarryOnce) keepKakuCarryOnce = false else kakuCarry = emptyList()
         kakuBitmap?.let { if (!it.isRecycled) it.recycle() }
         kakuBitmap = null
 
@@ -1245,6 +1246,7 @@ class YomidroidAccessibilityService : AccessibilityService() {
                         if (overlayPopupWebView == null) {
                             overlayPopupWebView = OverlayPopupWebView(this@YomidroidAccessibilityService).also {
                                 it.dictionaryCssMap = dictConfigManager?.getAllDictionaryCss() ?: emptyMap()
+                it.pinnedProvider = { kakuPinned() }
                             }
                         }
 
@@ -1328,6 +1330,11 @@ class YomidroidAccessibilityService : AccessibilityService() {
     private var kakuBitmap: Bitmap? = null
     private var kakuBoxRect: Rect? = null
     private var kakuVertical = false
+    /** Earlier bubbles collected with the + button (bounds are off-screen on purpose). */
+    private var kakuCarry: List<OcrResult> = emptyList()
+    private var keepKakuCarryOnce = false
+    /** Where the edit cursor goes (offset in the single-line text), -1 = end. */
+    private var kakuCursor = -1
     private var pendingBoxRequest: Pair<Rect, Boolean>? = null
     private var captureInFlight = false
 
@@ -1463,11 +1470,13 @@ class YomidroidAccessibilityService : AccessibilityService() {
                     bitmap.recycle()
                     return@withContext
                 }
-                showTextOverlay(shifted, bitmap, bitmap.width, bitmap.height, 0, 0)
+                val all = kakuCarry + shifted
+                kakuCursor = -1
+                showTextOverlay(all, bitmap, bitmap.width, bitmap.height, 0, 0)
                 kakuBitmap = bitmap
                 kakuBoxRect = Rect(rect)
                 kakuVertical = vertical
-                showKakuPanel(shifted, rect)
+                showKakuPanel(all, rect)
             }
         }
     }
@@ -1481,12 +1490,17 @@ class YomidroidAccessibilityService : AccessibilityService() {
             context = this,
             lines = results.map { it.text },
             alternatives = results.map { it.alternatives },
-            onSwap = { line, index, ch -> applyPanelSwap(line, index, ch) },
             maxHeightPx = (screenHeight * 0.30f).toInt(),
             onChar = { line, index ->
                 currentOcrResults.getOrNull(line)?.let { onTextTapped(it, index) }
             },
+            onSwap = { line, index, ch -> applyPanelSwap(line, index, ch) },
+            onDelete = { line, index -> applyPanelDelete(line, index) },
+            onCursor = { kakuCursor = it },
             onEdit = { startPanelEdit() },
+            onTranslate = { text -> sendToTranslator(text) },
+            onAdd = { addMoreText() },
+            onStripShown = { overlayPopupWebView?.hide() },
             onClose = { removeOverlay() }
         )
         val lp = android.widget.FrameLayout.LayoutParams(
@@ -1520,6 +1534,7 @@ class YomidroidAccessibilityService : AccessibilityService() {
         window.show(
             initialText = initial,
             crop = crop,
+            cursor = kakuCursor,
             onDone = { newText ->
                 ocrEditWindow = null
                 overlayContainer?.visibility = View.VISIBLE
@@ -1553,6 +1568,7 @@ class YomidroidAccessibilityService : AccessibilityService() {
     private fun rebuildKakuOverlay(results: List<OcrResult>) {
         val bmp = kakuBitmap ?: return
         val boxRect = kakuBoxRect ?: return
+        keepKakuCarryOnce = true // removeOverlay() must not forget the collected text
         kakuBitmap = null // removeOverlay() recycles it otherwise
         showTextOverlay(results, bmp, bmp.width, bmp.height, 0, 0)
         kakuBitmap = bmp
@@ -1573,6 +1589,75 @@ class YomidroidAccessibilityService : AccessibilityService() {
             if (i == line) OcrResult(newText, r.lineBounds, r.charBounds, alts) else r
         }
         rebuildKakuOverlay(results)
+    }
+
+    /** Removes one character (bounds and proposals included) from the panel text. */
+    private fun applyPanelDelete(line: Int, index: Int) {
+        val old = currentOcrResults.getOrNull(line) ?: return
+        if (index !in old.text.indices) return
+        val newText = old.text.removeRange(index, index + 1)
+        val results = currentOcrResults.mapIndexedNotNull { i, r ->
+            if (i != line) return@mapIndexedNotNull r
+            if (newText.isEmpty()) return@mapIndexedNotNull null
+            val bounds = r.charBounds.toMutableList().also { if (index < it.size) it.removeAt(index) }
+            val alts = r.alternatives?.toMutableList()?.also { if (index < it.size) it.removeAt(index) }
+            val union = Rect(bounds[0]).also { u -> bounds.forEach { u.union(it) } }
+            OcrResult(newText, union, bounds, alts)
+        }
+        if (results.isEmpty()) {
+            removeOverlay()
+            return
+        }
+        rebuildKakuOverlay(results)
+    }
+
+    /** + button: keep the text collected so far and go back to the capture box. */
+    private fun addMoreText() {
+        val off = Rect(-10000, -10000, -9990, -9990)
+        kakuCarry = currentOcrResults.map { r ->
+            OcrResult(r.text, off, r.charBounds.map { Rect(off) }, r.alternatives)
+        }
+        keepKakuCarryOnce = true
+        removeOverlay()
+        Toast.makeText(this, "Select the next text", Toast.LENGTH_SHORT).show()
+    }
+
+    /** Hands the text to the translation app's pop-up (it is already on the clipboard). */
+    private fun sendToTranslator(text: String) {
+        fun launch(pkg: String?): Boolean = try {
+            val i = Intent(Intent.ACTION_PROCESS_TEXT).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_PROCESS_TEXT, text)
+                putExtra(Intent.EXTRA_PROCESS_TEXT_READONLY, true)
+                if (pkg != null) setPackage(pkg)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(if (pkg == null) Intent.createChooser(i, "Translate").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) else i)
+            true
+        } catch (e: Exception) {
+            Log.w(TAG, "Translate launch failed (${pkg ?: "any"}): ${e.message}")
+            false
+        }
+        if (launch("com.google.android.apps.translate")) return
+        if (launch(null)) return
+        try {
+            startActivity(
+                Intent.createChooser(
+                    Intent(Intent.ACTION_SEND).apply { type = "text/plain"; putExtra(Intent.EXTRA_TEXT, text) },
+                    "Translate"
+                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+        } catch (e: Exception) {
+            Toast.makeText(this, "No translation app found (text copied)", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    /** Popup pinning: the popup sits right beside the output panel, on the side away from the screen edge. */
+    private fun kakuPinned(): Pair<Boolean, Int>? {
+        val p = kakuPanel ?: return null
+        if (p.parent == null || p.height == 0) return null
+        val onTop = p.top < screenHeight / 2
+        return Pair(onTop, if (onTop) p.bottom else p.top)
     }
 
     /** Sends the user to the "Display over other apps" page, once per request. */
@@ -1719,6 +1804,7 @@ class YomidroidAccessibilityService : AccessibilityService() {
             if (overlayPopupWebView == null) {
                 overlayPopupWebView = OverlayPopupWebView(this).also {
                     it.dictionaryCssMap = dictConfigManager?.getAllDictionaryCss() ?: emptyMap()
+                it.pinnedProvider = { kakuPinned() }
                 }
             }
 

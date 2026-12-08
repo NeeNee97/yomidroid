@@ -29,86 +29,86 @@ private class CappedScrollView(context: Context, private val maxHeightPx: Int) :
 }
 
 /**
- * Kaku-style output panel: all recognized text in one place. Tap a character to look up from
- * there forward (the popup is Yomidroid's), Copy copies the text, Edit lets you correct it.
+ * Kaku-style output panel: all collected text as one line. Tap a character to look up from there
+ * forward (the popup is Yomidroid's); long-press for swap / delete choices; Copy, Translate,
+ * Edit, + (collect more text) and ✕ (close and forget) are in the top bar.
  */
 @SuppressLint("ViewConstructor", "ClickableViewAccessibility")
 class KakuTextPanel(
     context: Context,
     private val lines: List<String>,
     private val alternatives: List<List<List<String>>?>,
-    private val onSwap: (line: Int, index: Int, ch: String) -> Unit,
     maxHeightPx: Int,
     private val onChar: (line: Int, index: Int) -> Unit,
+    private val onSwap: (line: Int, index: Int, ch: String) -> Unit,
+    private val onDelete: (line: Int, index: Int) -> Unit,
+    private val onCursor: (offset: Int) -> Unit,
     private val onEdit: () -> Unit,
+    private val onTranslate: (text: String) -> Unit,
+    private val onAdd: () -> Unit,
+    private val onStripShown: () -> Unit,
     private val onClose: () -> Unit
 ) : LinearLayout(context) {
 
     private val density = resources.displayMetrics.density
-    private val shown = lines.joinToString("\n")
+    private val shown = lines.joinToString("")
     private val body = TextView(context)
     private var strip: HorizontalScrollView? = null
-    private var stripRow: LinearLayout? = null
 
-    /** (offset in shown text, line, index in line) for a touch, or null on a line break / empty. */
+    /** (offset in shown text, line, index in line) for a touch, or null when empty. */
     private fun locate(e: MotionEvent): Triple<Int, Int, Int>? {
         if (shown.isEmpty()) return null
         val offset = body.getOffsetForPosition(e.x, e.y).coerceIn(0, shown.length - 1)
-        if (shown[offset] == '\n') return null
-        var line = 0
         var base = 0
         for ((i, l) in lines.withIndex()) {
-            line = i
-            if (offset <= base + l.length - 1) break
-            base += l.length + 1
+            if (offset < base + l.length) return Triple(offset, i, offset - base)
+            base += l.length
         }
-        return Triple(offset, line, offset - base)
+        return null
     }
 
-    private fun showStrip(line: Int, index: Int, alts: List<String>) {
+    private fun showStrip(offset: Int, line: Int, index: Int, alts: List<String>) {
         removeStrip()
+        onCursor(offset + 1)
         val row = LinearLayout(context).apply { orientation = HORIZONTAL }
-        for (a in alts) {
-            val chip = TextView(context).apply {
-                text = a
+        fun chip(label: String, color: Int, action: () -> Unit) {
+            val c = TextView(context).apply {
+                text = label
                 textSize = 22f
                 setTextColor(Color.WHITE)
                 gravity = Gravity.CENTER
-                tag = a
                 val p = (10 * density).toInt()
                 setPadding(p, p / 2, p, p / 2)
                 minWidth = (44 * density).toInt()
-                background = chipBg()
+                background = GradientDrawable().apply {
+                    setColor(color)
+                    cornerRadius = 8 * density
+                }
                 val lp = LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT)
                 lp.rightMargin = (6 * density).toInt()
                 layoutParams = lp
-                setOnClickListener { removeStrip(); onSwap(line, index, a) }
+                setOnClickListener { removeStrip(); action() }
             }
-            row.addView(chip)
+            row.addView(c)
         }
+        chip("🗑", 0x88C62828.toInt()) { onCursor(offset); onDelete(line, index) }
+        for (a in alts) chip(a, 0x662196F3) { onSwap(line, index, a) }
         val sv = HorizontalScrollView(context).apply {
             isHorizontalScrollBarEnabled = false
             addView(row)
         }
-        stripRow = row
         strip = sv
         addView(sv, 1, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
             topMargin = (4 * density).toInt()
             bottomMargin = (4 * density).toInt()
         })
+        onStripShown()
     }
 
     private fun removeStrip() {
         strip?.let { removeView(it) }
         strip = null
-        stripRow = null
     }
-
-    private fun chipBg() = GradientDrawable().apply {
-        setColor(0x662196F3)
-        cornerRadius = 8 * density
-    }
-
 
     init {
         orientation = VERTICAL
@@ -124,7 +124,9 @@ class KakuTextPanel(
             orientation = HORIZONTAL
             gravity = Gravity.END
         }
-        bar.addView(button("Copy") { copy() })
+        bar.addView(button("+") { onAdd() })
+        bar.addView(button("Translate") { copy(false); onTranslate(shown) })
+        bar.addView(button("Copy") { copy(true) })
         bar.addView(button("Edit") { onEdit() })
         bar.addView(button("✕") { onClose() })
         addView(bar)
@@ -149,13 +151,9 @@ class KakuTextPanel(
 
             override fun onLongPress(e: MotionEvent) {
                 val pos = locate(e) ?: return
-                val alts = alternatives.getOrNull(pos.second)?.getOrNull(pos.third)
-                if (alts.isNullOrEmpty()) {
-                    Toast.makeText(context, "No alternatives for this character", Toast.LENGTH_SHORT).show()
-                    return
-                }
+                val alts = alternatives.getOrNull(pos.second)?.getOrNull(pos.third) ?: emptyList()
                 highlight(pos.first, 1)
-                showStrip(pos.second, pos.third, alts)
+                showStrip(pos.first, pos.second, pos.third, alts)
             }
         })
         body.setOnTouchListener { _, ev ->
@@ -173,7 +171,7 @@ class KakuTextPanel(
         textSize = 14f
         gravity = Gravity.CENTER
         val h = (8 * density).toInt()
-        setPadding((14 * density).toInt(), h, (14 * density).toInt(), h)
+        setPadding((11 * density).toInt(), h, (11 * density).toInt(), h)
         background = GradientDrawable().apply {
             setColor(0x442196F3)
             cornerRadius = 8 * density
@@ -184,10 +182,10 @@ class KakuTextPanel(
         setOnClickListener { action() }
     }
 
-    private fun copy() {
+    private fun copy(toast: Boolean) {
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        cm.setPrimaryClip(ClipData.newPlainText("Yomidroid", lines.joinToString("")))
-        Toast.makeText(context, "Copied", Toast.LENGTH_SHORT).show()
+        cm.setPrimaryClip(ClipData.newPlainText("Yomidroid", shown))
+        if (toast) Toast.makeText(context, "Copied", Toast.LENGTH_SHORT).show()
     }
 
     private fun highlight(start: Int, length: Int) {
@@ -199,26 +197,6 @@ class KakuTextPanel(
         body.text = s
     }
 
-    /** Marks the dictionary match: [unifiedIndex] counts characters without line breaks. */
-    fun highlightUnified(unifiedIndex: Int, length: Int) {
-        var remaining = unifiedIndex
-        var offset = 0
-        for (l in lines) {
-            if (remaining < l.length) {
-                offset += remaining
-                break
-            }
-            remaining -= l.length
-            offset += l.length + 1
-        }
-        var end = offset
-        var left = length
-        var pos = offset
-        while (left > 0 && pos < shown.length) {
-            if (shown[pos] != '\n') left--
-            pos++
-            end = pos
-        }
-        highlight(offset, end - offset)
-    }
+    /** Marks the dictionary match; [unifiedIndex] is an offset into the single-line text. */
+    fun highlightUnified(unifiedIndex: Int, length: Int) = highlight(unifiedIndex, length)
 }

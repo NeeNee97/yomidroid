@@ -67,6 +67,12 @@ class OverlayPopupWebView(private val context: Context) {
     // into the JSON payload so the popup can expose a "← original" reset.
     private var pendingOriginalMatchedText: String? = null
 
+    /**
+     * When set and non-null, the popup is pinned directly beside the Kaku output panel instead of
+     * next to the text: Pair(panelIsOnTop, panel edge facing the popup, in container coordinates).
+     */
+    var pinnedProvider: (() -> Pair<Boolean, Int>?)? = null
+
     val isVisible: Boolean get() = webView?.visibility == View.VISIBLE
 
     /**
@@ -149,6 +155,19 @@ class OverlayPopupWebView(private val context: Context) {
 
         val containerH = container.height.takeIf { it > 0 } ?: context.resources.displayMetrics.heightPixels
         val containerW = container.width.takeIf { it > 0 } ?: context.resources.displayMetrics.widthPixels
+
+        pinnedProvider?.invoke()?.let { (panelOnTop, edge) ->
+            val gap = (6 * density).toInt()
+            val minH = (140 * density).toInt()
+            val avail = if (panelOnTop) containerH - edge - gap - edgePad else edge - gap - edgePad
+            val h = maxHeight.coerceAtLeast(minH).coerceAtMost(avail.coerceAtLeast(minH))
+            val w = (containerW - 2 * edgePad).coerceAtMost(maxWidth)
+            return FrameLayout.LayoutParams(w, h).apply {
+                gravity = Gravity.TOP or Gravity.START
+                leftMargin = (containerW - w) / 2
+                topMargin = if (panelOnTop) edge + gap else (edge - gap - h).coerceAtLeast(edgePad)
+            }
+        }
 
         // Compute usable dimensions for each direction, clamped to max
         data class Candidate(val w: Int, val h: Int, val x: Int, val y: Int)
@@ -339,7 +358,7 @@ class OverlayPopupWebView(private val context: Context) {
         val container = currentContainer ?: return
 
         val density = context.resources.displayMetrics.density
-        val minHeight = (80 * density).toInt()
+        val minHeight = ((if (pinnedProvider?.invoke() != null) 140 else 80) * density).toInt()
         val targetHeight = (contentHeightPx + (8 * density).toInt())
             .coerceIn(minHeight, maxPopupHeight)
 

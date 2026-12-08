@@ -31,7 +31,7 @@ class OcrEditWindow(
 ) {
     private var root: View? = null
 
-    fun show(initialText: String, crop: Bitmap?, onDone: (String) -> Unit, onCancel: () -> Unit) {
+    fun show(initialText: String, crop: Bitmap?, cursor: Int = -1, onDone: (String) -> Unit, onCancel: () -> Unit) {
         dismiss()
 
         val density = context.resources.displayMetrics.density
@@ -74,7 +74,7 @@ class OcrEditWindow(
 
         val edit = EditText(context)
         edit.setText(initialText)
-        edit.setSelection(initialText.length)
+        edit.setSelection(if (cursor in 0..initialText.length) cursor else initialText.length)
         edit.setTextColor(Color.WHITE)
         edit.setTextSize(TypedValue.COMPLEX_UNIT_SP, 24f)
         edit.setSingleLine(true)
